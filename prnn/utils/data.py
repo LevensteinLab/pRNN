@@ -8,6 +8,33 @@ from shutil import copytree, ignore_patterns
 from pathlib import Path
 from torch.utils.data import DataLoader, Dataset
 
+
+def raw_frames_to_uint8(raw):
+    """Return ToTensor frames (float32 in [0, 1]) as the uint8 bytes they came from.
+
+    Raw datasets store ``raw.npy`` as uint8 (4x smaller than float32); the
+    loaders turn it back with :func:`raw_frames_to_tensor`.  The conversion is
+    checked to be exact, so the model sees bit-identical inputs.
+    """
+    raw = np.asarray(raw)
+    if raw.dtype == np.uint8:
+        return raw
+    frames = np.rint(raw * 255).astype(np.uint8)
+    if not np.array_equal(raw_frames_to_tensor(frames).numpy(), raw):
+        raise ValueError("Raw frames are not ToTensor images (uint8 / 255); refusing a lossy uint8 conversion.")
+    return frames
+
+
+def raw_frames_to_tensor(frames):
+    """Float32 frames in [0, 1] from uint8 ``raw.npy`` data, exactly as torchvision's ToTensor."""
+    if frames.dtype != np.uint8:
+        raise TypeError(
+            f"raw.npy frames must be uint8, but found {frames.dtype}. "
+            "Convert float32 raw datasets to uint8 before training."
+        )
+    return torch.from_numpy(np.array(frames)).to(torch.float32).div(255)
+
+
 class TrajDataset(Dataset):
     def __init__(self, folder: str, seq_length: int, n_trajs: int,
                  act_datatype=None, n_obs=1):
@@ -42,8 +69,8 @@ class TrajRawDataset(TrajDataset):
         self.act = act
 
     def __getitem__(self, index):
-        raw = np.load(self._data_dir + '/' + str(index+1) + "/raw.npy")[:self.seq_length+1]
-        raw = torch.tensor(raw, dtype=torch.float32)
+        raw = np.load(self._data_dir + '/' + str(index+1) + "/raw.npy", mmap_mode='r')[:self.seq_length+1]
+        raw = raw_frames_to_tensor(raw)
         if not self.act:
             return raw
         act = np.load(self._data_dir + '/' + str(index+1) + "/act.npy")[:,:self.seq_length]
@@ -72,6 +99,8 @@ class RandomRawDataset(TrajDataset):
             raw_path = traj_dir / "raw.npy"
             if raw_path.exists():
                 raw = np.load(str(raw_path), mmap_mode='r')
+                if raw.dtype != np.uint8:
+                    raise TypeError(f"{raw_path} holds {raw.dtype} frames; raw datasets must be uint8.")
                 if raw_length is None:
                     raw_length = raw.shape[0]
                 elif raw.shape[0] != raw_length:
@@ -97,8 +126,7 @@ class RandomRawDataset(TrajDataset):
         raw_idx = index % self._raw_length
 
         raw = np.load(str(self._raw_files[traj_idx]), mmap_mode='r')[raw_idx]
-        raw = torch.tensor(raw, dtype=torch.float32)
-        return raw
+        return raw_frames_to_tensor(raw)
 
 def generate_trajectories(
             env,
@@ -150,7 +178,7 @@ def generate_trajectories(
                 new_obs, new_act, new_state = new_data[0], new_data[1], new_data[2]
                 if save_raw:
                     raw = np.load(str(child / "raw.npy"))
-                    new_raw = new_data[4]
+                    new_raw = raw_frames_to_uint8(new_data[4])
                     raw = np.concatenate((raw, new_raw), axis=1)
                     np.save(str(child / "raw.npy"), raw)
                 if env.n_obs > 1: # for multimodal observations
@@ -179,7 +207,7 @@ def generate_trajectories(
             obs, act, state = data[0], data[1], data[2]
             if save_raw:
                 raw_data = data[4]
-                np.save(str(traj_dir / "raw.npy"), raw_data)
+                np.save(str(traj_dir / "raw.npy"), raw_frames_to_uint8(raw_data))
             last_state = env.save_state(state)
             if env.n_obs > 1: # for multimodal observations
                 for j in range(env.n_obs):
@@ -242,10 +270,11 @@ class MergedTrajDataset(TrajDataset):
                 act = np.load(self._data_dir[i] + '/' + str(index+1) + "/act.npy")[:,:self.seq_length]
                 if not self.raw:
                     obs = np.load(self._data_dir[i] + '/' + str(index+1) + "/obs.npy")[:,:self.seq_length+1]
+                    obs = torch.tensor(obs, dtype=torch.float32)
                 else:
-                    obs = np.load(self._data_dir[i] + '/' + str(index+1) + "/raw.npy")[:self.seq_length+1]
+                    obs = np.load(self._data_dir[i] + '/' + str(index+1) + "/raw.npy", mmap_mode='r')[:self.seq_length+1]
+                    obs = raw_frames_to_tensor(obs)
                 act = torch.tensor(act, dtype=self.act_type)
-                obs = torch.tensor(obs, dtype=torch.float32)
                 break
             except FileNotFoundError:
                 index-=n

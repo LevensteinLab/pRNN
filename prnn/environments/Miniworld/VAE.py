@@ -30,7 +30,9 @@ class VAE(nn.Module):
         self.kld_weight = kld_weight
         self.encoder_decay = weight_decay
 
-        n_channels, kernel_sizes, strides, paddings, output_paddings = net_config
+        # Copies: build_decoder reverses these lists in place, which would otherwise
+        # change the caller's config (e.g. the net_config logged to W&B).
+        n_channels, kernel_sizes, strides, paddings, output_paddings = (list(values) for values in net_config)
 
         self.build_encoder(in_channels, n_channels, kernel_sizes, strides, paddings)
 
@@ -163,7 +165,9 @@ class VarAutoEncoder(pl.LightningModule): # This is for VAE pretraining
         self.kld_weight = kld_weight
         self.encoder_decay = weight_decay
 
-        n_channels, kernel_sizes, strides, paddings, output_paddings = net_config
+        # Copies: build_decoder reverses these lists in place, which would otherwise
+        # change the caller's config (e.g. the net_config logged to W&B).
+        n_channels, kernel_sizes, strides, paddings, output_paddings = (list(values) for values in net_config)
 
         self.build_encoder(in_channels, n_channels, kernel_sizes, strides, paddings)
 

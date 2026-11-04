@@ -264,20 +264,26 @@ class MergedTrajDataset(TrajDataset):
     def __len__(self):
         return sum(self.n_trajs)
     def __getitem__(self, index):
-        #Try finding the traj in the folder, if the index is higher than n_trajs for that folder, go to the next one
+        # Folder i holds merged indices [sum(n_trajs[:i]), sum(n_trajs[:i+1])).
+        # Select it by count, not by a missing file: a folder may hold more
+        # trajectories than the n_trajs exposed from it.
+        if index < 0:
+            raise IndexError(index)
         for i, n in enumerate(self.n_trajs):
-            try:
-                act = np.load(self._data_dir[i] + '/' + str(index+1) + "/act.npy")[:,:self.seq_length]
-                if not self.raw:
-                    obs = np.load(self._data_dir[i] + '/' + str(index+1) + "/obs.npy")[:,:self.seq_length+1]
-                    obs = torch.tensor(obs, dtype=torch.float32)
-                else:
-                    obs = np.load(self._data_dir[i] + '/' + str(index+1) + "/raw.npy", mmap_mode='r')[:self.seq_length+1]
-                    obs = raw_frames_to_tensor(obs)
-                act = torch.tensor(act, dtype=self.act_type)
+            if index < n:
                 break
-            except FileNotFoundError:
-                index-=n
+            index -= n
+        else:
+            raise IndexError(index)
+        traj_dir = self._data_dir[i] + '/' + str(index+1)
+        act = np.load(traj_dir + "/act.npy")[:,:self.seq_length]
+        if not self.raw:
+            obs = np.load(traj_dir + "/obs.npy")[:,:self.seq_length+1]
+            obs = torch.tensor(obs, dtype=torch.float32)
+        else:
+            obs = np.load(traj_dir + "/raw.npy", mmap_mode='r')[:self.seq_length+1]
+            obs = raw_frames_to_tensor(obs)
+        act = torch.tensor(act, dtype=self.act_type)
         return obs, act
 
 def mergeDatasets(envs, batch_size=1, shuffle=True, num_workers=0, mixed_batch=True, raw=False):

@@ -290,10 +290,12 @@ class MiniworldRandomAgent(Agent):
 
 def create_agent(envname, env, agentkey, agentname = "", savefolder=None):
     if agentkey == 'RandomActionAgent':
-        # Left, right, forward, pickup; any further MiniGrid actions (drop,
-        # toggle, done, e.g. in seven-action LRoom) are never taken.
-        action_probability = np.zeros(env.action_space.n)
-        action_probability[:4] = [0.15,0.15,0.6,0.1]
+        if 'LRoom' in envname:
+            action_probability = np.array([0.15,0.15,0.6,0.1,0,0,0])
+        elif 'Alternation' in envname:
+            action_probability = np.array([0.15,0.15,0.6,0.1,0,0,0])
+        else:
+            action_probability = np.array([0.15,0.15,0.6,0.1])
         agent = RandomActionAgent(env.action_space, action_probability)
 
     elif agentkey == 'RatInABoxAgent':

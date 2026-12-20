@@ -102,6 +102,7 @@ NET_KWARGS = dict(
     bias_lr=0.1,
     f=0.05,
     dropp=0.0,  # no dropout
+    bptttrunc=20,  # main chain is SEQ_LEN - k = 95 steps -> cuts at 20, 40, 60, 80
 )
 
 # Benchmark run: matches trainNet_gimbl.py defaults
@@ -303,6 +304,17 @@ def reference():
             "`python tests/test_training_regression.py --make-reference`."
         )
     return load_reference()
+
+
+def test_config_crosses_truncation():
+    """The main chain must be longer than bptttrunc, or truncation is never exercised."""
+    env, _ = make_env_and_agent()
+    pn = make_net(env)
+    main_steps = SEQ_LEN - NET_KWARGS["k"]
+    assert pn.pRNN.rnn.trunc == NET_KWARGS["bptttrunc"]
+    assert main_steps > 2 * pn.pRNN.rnn.trunc, (
+        f"{main_steps} main steps with trunc={pn.pRNN.rnn.trunc}: fewer than 2 cuts per sequence"
+    )
 
 
 @pytest.mark.parametrize("device", DEVICES)

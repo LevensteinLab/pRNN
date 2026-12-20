@@ -57,6 +57,7 @@ import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import argparse
+import contextlib
 import copy
 import random
 import subprocess
@@ -115,6 +116,13 @@ RTOL = 1e-5
 ATOL = 1e-6
 
 MODES = ["single", "batched", "epoch"]
+IMPLS = ["loop", "diagonal"]  # thetaRNNLayer.diagonal False / True; reference is always "loop"
+
+# Diagonal vs loop is checked in float64, where they agree to ~1e-15. In float32 they differ
+# by rounding (~3e-7 relative per gradient), which training then amplifies over steps, so a
+# float32 comparison can't tell rounding from a real bug.
+F64_RTOL = 1e-9
+F64_ATOL = 1e-11
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
@@ -190,11 +198,32 @@ def readout(pn, data):
     }
 
 
-def run_mode(mode, data, device="cpu"):
+@contextlib.contextmanager
+def default_dtype(dtype):
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(old)
+
+
+def to_dtype(data, dtype):
+    cast = lambda pair: tuple(x.to(dtype) for x in pair)
+    return {"train": [cast(p) for p in data["train"]], "eval": cast(data["eval"])}
+
+
+def run_mode(mode, data, device="cpu", impl="loop", dtype=torch.float32):
     """Train from a fixed init in the given mode on the given device; return outputs + wall time."""
+    with default_dtype(dtype):
+        return _run_mode(mode, to_dtype(data, dtype), device, impl)
+
+
+def _run_mode(mode, data, device, impl):
     set_deterministic(True)
     env, agent = make_env_and_agent()
     pn = make_net(env)
+    pn.pRNN.rnn.diagonal = impl == "diagonal"
     pn.pRNN.to(device)
 
     losses = []
@@ -272,10 +301,11 @@ def load_reference():
 # ----------------------------------------------------------------------------
 # Benchmark (realistic size; times training, not correctness)
 # ----------------------------------------------------------------------------
-def benchmark(device):
+def benchmark(device, impl="loop"):
     set_deterministic(False)  # time what real training would run
     env, agent = make_env_and_agent()
     pn = make_net(env, hidden_size=BENCH["hidden_size"])
+    pn.pRNN.rnn.diagonal = impl == "diagonal"
     pn.pRNN.to(device)
     trajs = generate_trajectories(env, agent, BENCH["batch_size"], BENCH["seq_len"], SEED + 5000)
     obs, act = stack(trajs, device)
@@ -317,15 +347,16 @@ def test_config_crosses_truncation():
     )
 
 
+@pytest.mark.parametrize("impl", IMPLS)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mode", MODES)
-def test_deterministic(mode, device):
+def test_deterministic(mode, device, impl):
     """Same code, same seed, run twice -> bit-identical. If this fails, nothing else is meaningful."""
     d = generate_data()
-    a = run_mode(mode, d, device)
-    b = run_mode(mode, d, device)
+    a = run_mode(mode, d, device, impl)
+    b = run_mode(mode, d, device, impl)
     problems = compare(a, b, exact=True)
-    assert not problems, f"[{device}/{mode}] not deterministic:\n  " + "\n  ".join(problems)
+    assert not problems, f"[{device}/{mode}/{impl}] not deterministic:\n  " + "\n  ".join(problems)
 
 
 def test_data_generation_matches_reference(reference):
@@ -341,13 +372,13 @@ def test_data_generation_matches_reference(reference):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mode", MODES)
-def test_matches_reference(mode, device, reference):
-    """Training output on this branch matches the pre-change reference, on the same device."""
+def test_matches_reference(mode, device, reference, impl="loop"):
+    """The original loop on this branch still matches the pre-change reference (float32)."""
     if device not in reference["results"]:
         pytest.skip(f"reference has no {device} results (made on a node without {device})")
-    new = run_mode(mode, reference["data"], device)
+    new = run_mode(mode, reference["data"], device, impl)
     ref = reference["results"][device][mode]
-    where = f"{device}/{mode}"
+    where = f"{device}/{mode}/{impl}"
     if device == "cuda" and reference.get("gpu") != gpu_name():
         print(f"\nNOTE: reference GPU {reference.get('gpu')} != current {gpu_name()}")
     problems = compare(new, ref)
@@ -355,6 +386,59 @@ def test_matches_reference(mode, device, reference):
         f"[{where}] differs from reference (commit {reference['commit']}):\n  "
         + "\n  ".join(problems)
     )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", ["single", "batched"])
+def test_diagonal_matches_loop_training(mode, device):
+    """Full training (trainStep + optimizer + readout), diagonal vs loop, in float64.
+    ("epoch" is left out: the env hands back float32 observations; it runs the same layer.)"""
+    d = generate_data()
+    a = run_mode(mode, d, device, "loop", torch.float64)
+    b = run_mode(mode, d, device, "diagonal", torch.float64)
+    problems = compare(b, a, rtol=F64_RTOL, atol=F64_ATOL)
+    assert not problems, f"[{device}/{mode}] diagonal != loop in float64:\n  " + "\n  ".join(problems)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batched", [False, True])
+def test_diagonal_matches_loop_layer(batched, device):
+    """thetaRNNLayer alone: diagonal vs loop on random input, NONZERO noise, random h0 and a
+    short trunc (several cuts). Compares outputs, final state and every gradient. This covers
+    what the training test can't: noise remapping and the inputs' gradient. float64."""
+    set_deterministic(True)
+    env, _ = make_env_and_agent()
+    rnn = make_net(env).pRNN.rnn.to(device=device, dtype=torch.float64)
+    rnn.trunc = 7
+    K, L, B, N, I = rnn.theta, 40, 3, rnn.cell.hidden_size, rnn.cell.input_size
+    g = torch.Generator().manual_seed(SEED)
+    rand = lambda *shape: torch.randn(*shape, generator=g, dtype=torch.float64).to(device)
+    if batched:
+        x, z, h0 = rand(K + 1, L, I, B), 0.1 * rand(K + 1, L + 1, N, B), rand(B, 1, N).relu()
+        w_out, w_last = rand(K + 1, L, N, B), rand(1, B, N)
+    else:
+        x, z, h0 = rand(K + 1, L, I), 0.1 * rand(K + 1, L + 1, N), rand(1, 1, N).relu()
+        w_out, w_last = rand(K + 1, L, N), rand(1, 1, N)
+
+    def run(diagonal):
+        rnn.diagonal = diagonal
+        xi = x.clone().requires_grad_(True)
+        rnn.zero_grad()
+        out, last = rnn(xi, internal=z, state=h0, theta=K, batched=batched)
+        ((out * w_out).sum() + (last * w_last).sum()).backward()
+        grads = {n: p.grad.detach().clone() for n, p in rnn.named_parameters()}
+        return out.detach(), last.detach(), grads, xi.grad.detach()
+
+    o1, l1, g1, x1 = run(False)
+    o2, l2, g2, x2 = run(True)
+    rnn.diagonal = False
+    assert o1.shape == o2.shape and l1.shape == l2.shape
+    tol = dict(rtol=F64_RTOL, atol=F64_ATOL)
+    torch.testing.assert_close(o2, o1, **tol)
+    torch.testing.assert_close(l2, l1, **tol)
+    torch.testing.assert_close(x2, x1, **tol)
+    for n in g1:
+        torch.testing.assert_close(g2[n], g1[n], **tol, msg=f"grad {n}")
 
 
 # ----------------------------------------------------------------------------
@@ -375,8 +459,10 @@ if __name__ == "__main__":
     if args.benchmark:
         print(f"benchmark: {BENCH}")
         for dev in DEVICES:
-            med, lo, hi = benchmark(dev)
-            print(f"  {dev:5s} median {med * 1e3:8.1f} ms/step  (min {lo * 1e3:.1f}, max {hi * 1e3:.1f})")
+            for impl in IMPLS:
+                med, lo, hi = benchmark(dev, impl)
+                print(f"  {dev:5s} {impl:9s} median {med * 1e3:8.1f} ms/step"
+                      f"  (min {lo * 1e3:.1f}, max {hi * 1e3:.1f})")
 
     elif args.make_reference:
         if REFERENCE_PATH.exists() and not args.force:
@@ -422,8 +508,15 @@ if __name__ == "__main__":
                 continue
             for mode in MODES:
                 problems = compare(run_mode(mode, ref["data"], dev), ref["results"][dev][mode])
-                all_ok &= not problems
-                print(f"[{'OK  ' if not problems else 'FAIL'}] {dev}/{mode}")
-                for p in problems:
-                    print(f"         {p}")
+                checks = [(f"{dev}/{mode}/loop vs reference", problems)]
+                if mode != "epoch":
+                    a = run_mode(mode, ref["data"], dev, "loop", torch.float64)
+                    b = run_mode(mode, ref["data"], dev, "diagonal", torch.float64)
+                    checks.append((f"{dev}/{mode}/diagonal vs loop (f64)",
+                                   compare(b, a, rtol=F64_RTOL, atol=F64_ATOL)))
+                for name, probs in checks:
+                    all_ok &= not probs
+                    print(f"[{'OK  ' if not probs else 'FAIL'}] {name}")
+                    for p in probs:
+                        print(f"         {p}")
         raise SystemExit(0 if all_ok else 1)

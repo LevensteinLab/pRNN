@@ -388,6 +388,9 @@ class thetaRNNLayer(nn.Module):
         self.trunc = trunc
         self.theta = defaultTheta
         self.continuousTheta = continuousTheta  # whether or not to go from last theta = Theta to t+1 time step, v.s. return back to theta = 0 to t+1
+        # Opt-in: compute rollouts along diagonals, one batched cell call per timestep
+        # instead of theta+1 sequential calls (see _forward_diagonal). Same graph, same gradients.
+        self.diagonal = False
 
         # self.trunc = cell_kwargs["bptttrunc"] if "bptttrunc" in cell_kwargs else 50
 
@@ -454,6 +457,9 @@ class thetaRNNLayer(nn.Module):
         if theta is None:
             theta = self.theta
 
+        if getattr(self, "diagonal", False) and self.diagonal_supported(theta):
+            return self._forward_diagonal(input, internal, state, theta, batched)
+
         input, internal, state = self.preprocess_inputs(input, internal, state, theta, batched)
 
         # Consider unbind twice, rather than indexing later...
@@ -508,6 +514,77 @@ class thetaRNNLayer(nn.Module):
 
         state = torch.unsqueeze(state[0], 0)  # To match RNN builtin
         return torch.stack(outputs, 1), state
+
+    def diagonal_supported(self, theta) -> bool:
+        """The diagonal schedule needs rollouts that are dead ends (continuousTheta=False)
+        and a cell whose only state is h and that acts on each row independently."""
+        return (
+            theta > 0
+            and not getattr(self, "continuousTheta", False)
+            and type(self.cell) in (RNNCell, LayerNormRNNCell)
+        )
+
+    def _forward_diagonal(self, input, internal, state, theta, batched: bool):
+        """Same computation as forward(), scheduled along diagonals.
+
+        The loop above computes h[j, tau] (rollout step j branching from main step tau) in the
+        order tau=0: j=0..theta, tau=1: j=0..theta, ...: (theta+1) x L sequential cell calls.
+        Re-index by the observation each state predicts, g[t, k] = h[k, t - k]. Then
+            g[t, 0] = cell(g[t-1, 0],   input[0, t])          main chain
+            g[t, k] = cell(g[t-1, k-1], input[k, t - k])      rollouts, k >= 1
+        so every row at step t depends only on step t-1, and all theta+1 rows (x batch) go
+        through ONE cell call: L + theta sequential calls in total.
+
+        Truncated BPTT: the loop detaches the main state before main step n (n % trunc == 0),
+        but rollouts branching from step n-1 used the undetached state. Here row 0 gets the
+        detached copy of g[t-1, 0] and row 1 the original, so the same single edge is cut.
+
+        Positions with t - k outside 0..L-1 (the edge triangles) are computed from zero
+        input/noise and discarded; they never feed a kept state. Output shapes match forward().
+        """
+        input, internal, state = self.preprocess_inputs(input, internal, state, theta, batched)
+        K = theta
+        L = input.size(1)
+        N = self.cell.hidden_size
+
+        # -> (K+1, L, B, features)
+        if batched:
+            X = input.permute(0, 1, 3, 2)
+            Z = internal[:, :L].permute(0, 1, 3, 2)
+        else:
+            X = input.unsqueeze(2)
+            Z = internal[:, :L].unsqueeze(2)
+        h0 = torch.squeeze(state, 1)  # (B, N), or (1, N) to broadcast
+        B = max(X.size(2), Z.size(2), h0.size(0))
+        h0 = h0.expand(B, N)
+
+        # Skew onto the diagonal grid: Xg[t, k] = X[k, t - k]
+        T = L + K
+        Xg = X.new_zeros(T, K + 1, B, X.size(-1))
+        Zg = Z.new_zeros(T, K + 1, B, N)
+        for k in range(K + 1):
+            Xg[k : k + L, k] = X[k]
+            Zg[k : k + L, k] = Z[k]
+
+        R = (K + 1) * B
+        prev = h0.unsqueeze(0).expand(K + 1, B, N)  # rows >= 1 at t=0 are placeholders
+        outs = []
+        for t in range(T):
+            main = prev[0]
+            if t > 0 and t % self.trunc == 0:
+                main = main.detach()  # cut main -> main only; row 1 keeps the original
+            stack = torch.cat((main.unsqueeze(0), prev[:-1]), 0).reshape(R, N)
+            hy, _ = self.cell(Xg[t].reshape(R, -1), Zg[t].reshape(R, N), (stack,))
+            prev = hy.view(K + 1, B, N)
+            outs.append(prev)
+        G = torch.stack(outs, 0)  # (T, K+1, B, N)
+
+        # Back to the loop's layout: h[k, tau] = g[tau + k, k]
+        H = torch.stack([G[k : k + L, k] for k in range(K + 1)], 0)  # (K+1, L, B, N)
+        last = G[L - 1, 0].unsqueeze(0)  # final main state, (1, B, N)
+        if batched:
+            return H.permute(0, 1, 3, 2), last  # (K+1, L, N, B)
+        return H[:, :, 0, :], last  # (K+1, L, N)
 
 
 ## CUTTING OUT SPARSE GATED for now...

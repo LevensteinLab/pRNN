@@ -194,24 +194,25 @@ class RNNCell(BaseCell):
                 self.weight_hh, mean_std_ratio=mean_std_ratio, sparsity=sparsity
             )
 
-    def update_preactivation(self, input, hx, *args, **kwargs) -> Tensor:
+    def update_preactivation(self, input, hx, *args, i_input=None, **kwargs) -> Tensor:
         """
         Apply weight matricies to input and previous state.
+        i_input: optional precomputed input @ weight_ih.T (then `input` is not used).
         """
-
-        i_input = torch.mm(input, self.weight_ih.t())
+        if i_input is None:
+            i_input = torch.mm(input, self.weight_ih.t())
         h_input = torch.mm(hx, self.weight_hh.t())
         x = i_input + h_input
         return x
 
     def forward(
-        self, input: Tensor, internal: Tensor, state: Tensor
+        self, input: Tensor, internal: Tensor, state: Tensor, i_input=None
     ) -> Tuple[Tensor, Tensor]:  # tuple of hy
         """
         Add bias and apply activation function.
         """
         hx = state[0]
-        x = self.update_preactivation(input, hx)
+        x = self.update_preactivation(input, hx, i_input=i_input)
         hy = self.actfun(
             x + internal + self.bias
         )  # canonical RNN hidden state update (hx --> hy) but with an *internal* term
@@ -290,13 +291,13 @@ class LayerNormRNNCell(RNNCell):
         self.layernorm.mu = Parameter(torch.zeros(self.hidden_size) + self.layernorm.mu)
         self.bias = self.layernorm.mu
 
-    def forward(self, input: Tensor, internal: Tensor, state: Tensor):
+    def forward(self, input: Tensor, internal: Tensor, state: Tensor, i_input=None):
         """
         Apply LayerNorm before activation function. No adaptation.
         """
         hx = state[0]
         x = self.layernorm(
-            super().update_preactivation(input, hx)
+            super().update_preactivation(input, hx, i_input=i_input)
         )  # apply layernorm to output of preactivation
         hy = self.actfun(x + internal)
         return hy, (hy,)
@@ -388,6 +389,9 @@ class thetaRNNLayer(nn.Module):
         self.trunc = trunc
         self.theta = defaultTheta
         self.continuousTheta = continuousTheta  # whether or not to go from last theta = Theta to t+1 time step, v.s. return back to theta = 0 to t+1
+        # Opt-in: compute rollouts along diagonals, one batched cell call per timestep
+        # instead of theta+1 sequential calls (see _forward_diagonal). Same graph, same gradients.
+        self.diagonal = False
 
         # self.trunc = cell_kwargs["bptttrunc"] if "bptttrunc" in cell_kwargs else 50
 
@@ -454,6 +458,9 @@ class thetaRNNLayer(nn.Module):
         if theta is None:
             theta = self.theta
 
+        if getattr(self, "diagonal", False) and self.diagonal_supported(theta):
+            return self._forward_diagonal(input, internal, state, theta, batched)
+
         input, internal, state = self.preprocess_inputs(input, internal, state, theta, batched)
 
         # Consider unbind twice, rather than indexing later...
@@ -508,6 +515,85 @@ class thetaRNNLayer(nn.Module):
 
         state = torch.unsqueeze(state[0], 0)  # To match RNN builtin
         return torch.stack(outputs, 1), state
+
+    def diagonal_supported(self, theta) -> bool:
+        """The diagonal schedule needs rollouts that are dead ends (continuousTheta=False)
+        and a cell whose only state is h and that acts on each row independently."""
+        return (
+            theta > 0
+            and not getattr(self, "continuousTheta", False)
+            and type(self.cell) in (RNNCell, LayerNormRNNCell)
+        )
+
+    def _forward_diagonal(self, input, internal, state, theta, batched: bool):
+        """Same computation as forward(), scheduled along diagonals.
+
+        The loop above computes h[j, tau] (rollout step j branching from main step tau) in the
+        order tau=0: j=0..theta, tau=1: j=0..theta, ...: (theta+1) x L sequential cell calls.
+        Re-index by the observation each state predicts, g[t, k] = h[k, t - k]. Then
+            g[t, 0] = cell(g[t-1, 0],   input[0, t])          main chain
+            g[t, k] = cell(g[t-1, k-1], input[k, t - k])      rollouts, k >= 1
+        so every row at step t depends only on step t-1, and all theta+1 rows (x batch) go
+        through ONE cell call: L + theta sequential calls in total. The input projection
+        input @ weight_ih.T doesn't depend on h, so it is done once for all steps up front.
+
+        Truncated BPTT: the loop detaches the main state before main step n (n % trunc == 0),
+        but rollouts branching from step n-1 used the undetached state. Here row 0 gets the
+        detached copy of g[t-1, 0] and row 1 the original, so the same single edge is cut.
+
+        Positions with t - k outside 0..L-1 (the edge triangles) are computed from zero
+        input/noise and discarded; they never feed a kept state. Output shapes match forward().
+        """
+        input, internal, state = self.preprocess_inputs(input, internal, state, theta, batched)
+        K = theta
+        L = input.size(1)
+        N = self.cell.hidden_size
+
+        # -> (K+1, L, B, features)
+        if batched:
+            X = input.permute(0, 1, 3, 2)
+            Z = internal[:, :L].permute(0, 1, 3, 2)
+        else:
+            X = input.unsqueeze(2)
+            Z = internal[:, :L].unsqueeze(2)
+        h0 = torch.squeeze(state, 1)  # (B, N), or (1, N) to broadcast
+        B = max(X.size(2), Z.size(2), h0.size(0))
+        h0 = h0.expand(B, N)
+
+        # Input projection for every (row, timestep) in one matmul: it doesn't depend on h
+        P = torch.matmul(X, self.cell.weight_ih.t())  # (K+1, L, B or 1, N)
+
+        # Skew onto the diagonal grid: Pg[t, k] = P[k, t - k]
+        T = L + K
+        Pg = P.new_zeros(T, K + 1, B, N)
+        Zg = Z.new_zeros(T, K + 1, B, N)
+        for k in range(K + 1):
+            Pg[k : k + L, k] = P[k]
+            Zg[k : k + L, k] = Z[k]
+
+        # unbind once: indexing Pg[t] per step would make backward build a full-size
+        # zero gradient for every step (O(T^2) memory traffic)
+        Ps, Zs = Pg.unbind(0), Zg.unbind(0)
+
+        R = (K + 1) * B
+        prev = h0.unsqueeze(0).expand(K + 1, B, N)  # rows >= 1 at t=0 are placeholders
+        outs = []
+        for t in range(T):
+            main = prev[0]
+            if t > 0 and t % self.trunc == 0:
+                main = main.detach()  # cut main -> main only; row 1 keeps the original
+            stack = torch.cat((main.unsqueeze(0), prev[:-1]), 0).reshape(R, N)
+            hy, _ = self.cell(None, Zs[t].reshape(R, N), (stack,), i_input=Ps[t].reshape(R, N))
+            prev = hy.view(K + 1, B, N)
+            outs.append(prev)
+        G = torch.stack(outs, 0)  # (T, K+1, B, N)
+
+        # Back to the loop's layout: h[k, tau] = g[tau + k, k]
+        H = torch.stack([G[k : k + L, k] for k in range(K + 1)], 0)  # (K+1, L, B, N)
+        last = G[L - 1, 0].unsqueeze(0)  # final main state, (1, B, N)
+        if batched:
+            return H.permute(0, 1, 3, 2), last  # (K+1, L, N, B)
+        return H[:, :, 0, :], last  # (K+1, L, N)
 
 
 ## CUTTING OUT SPARSE GATED for now...

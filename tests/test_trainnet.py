@@ -104,10 +104,9 @@ def run_trainnet(tmp_path):
                 )
             pytest.fail(msg)
 
-        # loadNet likely expects the same string saveNet received (without "nets/" prefix and without ".pkl")
-        load_string = str(
-            Path("tmp") / tmp_path.name / savename
-        )  # e.g. "test_thRNN_0win_00/thRNN-test-s8"
+        # loadNet takes the path without ".pkl" and no longer adds "nets/" itself (since
+        # 2026-05-12), so load from the full path of the file saveNet wrote.
+        load_string = str(pkl_file.with_suffix(""))
 
         try:
             from prnn.utils.predictiveNet import PredictiveNet

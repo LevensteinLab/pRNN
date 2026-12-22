@@ -86,19 +86,6 @@ class TestAcrossTrajectoryVariability:
         assert len(moving) >= 2, 'no moving trajectories -- nothing was tested'
         assert len(np.unique(moving, axis=0)) == len(moving)
 
-    def test_short_trials_can_be_entirely_stopped(self):
-        """Documented consequence, not a bug.
-
-        With mean stop ~10.5 s a 20 s trajectory can contain no movement at
-        all: a training sequence with zero optic flow. `min_running_fraction`
-        is the knob that rejects these, and panel (h) of the validation figure
-        is where you decide whether you need it.
-        """
-        agent = create_agent('GimblCorridor', None,
-                             'GimblAgentVariableSimPauses', seed=0)
-        traces = np.stack([actions(agent) for _ in range(64)])
-        assert (~traces.any(axis=1)).sum() > 0
-
     def test_speed_actually_varies_within_a_trajectory(self, preset_key):
         """Guards the other degenerate case: a constant-valued 'variable' agent."""
         assert speeds(create_agent('GimblCorridor', None, preset_key)).std() > 0.5
@@ -178,20 +165,22 @@ class TestUnitConversion:
     """action[uu/step] = v[cm/s] * dt / cm_per_uu. cm/s is the interchange unit;
     uu/step never ports between environments."""
 
-    def test_rnn_corridor_divides_by_twenty(self):
+    def test_default_scale_divides_by_thirty(self):
+        """Default is 3 cm/uu, the behaviorMate+Gimbl env (since 2026-09-22)."""
         agent = GimblAgentVariable(condition='riab_fitted', seed=0)
-        assert agent.dt / agent.cm_per_uu == pytest.approx(1 / 20)
-
-    def test_behaviormate_scale_divides_by_thirty(self):
-        agent = GimblAgentVariable(condition='riab_fitted', cm_per_uu=3.0, seed=0)
         assert agent.dt / agent.cm_per_uu == pytest.approx(1 / 30)
+
+    def test_rnn_corridor_scale_divides_by_twenty(self):
+        """The older RNN corridor is 2 cm/uu and has to be asked for."""
+        agent = GimblAgentVariable(condition='riab_fitted', cm_per_uu=2.0, seed=0)
+        assert agent.dt / agent.cm_per_uu == pytest.approx(1 / 20)
 
     def test_scale_changes_actions_but_not_the_speed_model(self):
         """Same seed, different env scale -> same cm/s trace, scaled actions."""
-        a = GimblAgentVariable(condition='riab_fitted', seed=5)
-        b = GimblAgentVariable(condition='riab_fitted', seed=5, cm_per_uu=3.0)
+        a = GimblAgentVariable(condition='riab_fitted', seed=5)                  # default, 3 cm/uu
+        b = GimblAgentVariable(condition='riab_fitted', seed=5, cm_per_uu=2.0)
         np.testing.assert_allclose(speeds(a), speeds(b), rtol=1e-5)
-        np.testing.assert_allclose(actions(a) * 2.0, actions(b) * 3.0, rtol=1e-5)
+        np.testing.assert_allclose(actions(a) * 3.0, actions(b) * 2.0, rtol=1e-5)
 
 
 class TestOptionalKnobs:

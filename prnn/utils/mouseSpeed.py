@@ -46,14 +46,17 @@ references/riab.md):
 import numpy as np
 
 # --- Gimbl / pRNN unit conventions -------------------------------------------
-# The RNN Gimbl corridor is 2 cm/uu (90 uu = 180 cm) and one pRNN step is
-# 100 ms, so action[uu/step] = v[cm/s] * STEP_SECONDS / CM_PER_UU = v / 20.
-# Meghan's behaviorMate+Gimbl env is 3 cm/uu -> v / 30. The two scales are
-# settled and DIFFERENT: keep every trace in cm/s and apply the divisor of the
-# env you are driving. uu/step never ports between the two.
-CM_PER_UU = 3.0          # RNN corridor: 90 uu = 180 cm
+# One pRNN step is 100 ms, so action[uu/step] = v[cm/s] * STEP_SECONDS / CM_PER_UU.
+# The default is 3 cm/uu, Meghan's behaviorMate+Gimbl env -> v / 30 (default since
+# 2026-09-22). The older RNN Gimbl corridor is 2 cm/uu (90 uu = 180 cm) -> pass
+# cm_per_uu=2.0 for v / 20. The two scales are settled and DIFFERENT: keep every
+# trace in cm/s and apply the divisor of the env you are driving. uu/step never
+# ports between the two.
+CM_PER_UU = 3.0          # default: behaviorMate+Gimbl env, 3 cm/uu
 STEP_SECONDS = 0.1       # one pRNN step = 100 ms
-TRACK_CM = 180.0         # RNN corridor length, for lap counting
+TRACK_CM = 400.0         # default env track (4m_ctxA: lap of 133.32 uu at 3 cm/uu), for lap
+                         # counting. Per session it can differ (some ran 3600 mm); the older
+                         # 2 cm/uu RNN corridor is 180 cm.
 
 # --- bout-detection defaults, matching 20260728_0pf_analysis_ca3.py ----------
 BOUT_KW = dict(stationary_tolerance=1.0, min_duration=0.5, min_mean_speed=2.0,

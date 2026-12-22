@@ -594,8 +594,9 @@ class GimblAgentVariable:
 
         action[uu/step] = v[cm/s] * dt / cm_per_uu
 
-    with dt=0.1 s and cm_per_uu=2.0 for the RNN corridor, i.e. v/20. Meghan's
-    behaviorMate env is 3 cm/uu -> pass cm_per_uu=3.0 for v/30. Landmarks:
+    with dt=0.1 s and cm_per_uu=3.0 by default (Meghan's behaviorMate env), i.e.
+    v/30. The older RNN corridor is 2 cm/uu -> pass cm_per_uu=2.0 for v/20. Landmarks
+    (at 2 cm/uu):
     running mode 11.18 cm/s -> 0.56 uu/step; ceiling 20.15 -> 1.01.
 
     Speed is CLIPPED AT 0, never abs()'d -- the wheel is forward-only, and

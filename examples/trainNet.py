@@ -265,10 +265,10 @@ parser.add_argument(
 )
 
 parser.add_argument(
-    "--reg_lambda_h",
+    "--activity_reg_lambda",
     default=0.0,
     type=float,
-    help="Activity regularization strength: loss += reg_lambda_h * mean(|h|^reg_p) (Default: 0.0)",
+    help="Activity regularization strength: loss += activity_reg_lambda * mean(|h|^activity_reg_p) (Default: 0.0)",
 )
 
 parser.add_argument(

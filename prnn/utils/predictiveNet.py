@@ -19,6 +19,7 @@ import pickle
 import json
 import time
 import random
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -152,8 +153,8 @@ class PredictiveNet:
         target_rate=None,
         target_sparsity=None,
         decorrelate=False,
-        reg_lambda_h=0.0,
-        reg_p=1,
+        activity_reg_lambda=0.0,
+        activity_reg_p=1,
         trainBias=True,
         identityInit=False,
         dataloader=False,
@@ -231,8 +232,8 @@ class PredictiveNet:
         self.target_rate = target_rate
         self.target_sparsity = target_sparsity
         self.decorrelate = decorrelate
-        self.reg_lambda_h = reg_lambda_h
-        self.reg_p = reg_p
+        self.activity_reg_lambda = activity_reg_lambda
+        self.activity_reg_p = activity_reg_p
 
         # For single-step prediction
         self.state = torch.tensor([])
@@ -335,7 +336,9 @@ class PredictiveNet:
         else:
             target_sparsity, target_rate, decor = None, None, False
 
-        homeoloss, sparsity, meanrate = self.homeostaticLoss(h, target_sparsity, target_rate, decor)
+        homeoloss, sparsity, meanrate = self.homeostaticLoss(
+            h, target_sparsity, target_rate, decor, with_homeostat=with_homeostat
+        )
 
         loss = (
             with_homeostat * homeoloss
@@ -384,8 +387,9 @@ class PredictiveNet:
         else:
             target_sparsity, target_rate, decor = None, None, False
 
+        # sleep training code is not verified (see sleepEpoch); verify before running
         homeoloss, sparsity, meanrate = self.homeostaticLoss(
-            h_t, target_sparsity, target_rate, decor
+            h_t, target_sparsity, target_rate, decor, with_homeostat=with_homeostat
         )
 
         loss = with_homeostat * homeoloss + spontloss
@@ -417,7 +421,25 @@ class PredictiveNet:
         # self.addTrainingData('normrate',normrate.mean().item())
         return homeoloss, sparsity, meanrate
 
-    def homeostaticLoss(self, h, target_sparsity=None, target_rate=None, decorrelate=False):
+    def homeostaticLoss(
+        self,
+        h,
+        target_sparsity=None,
+        target_rate=None,
+        decorrelate=False,
+        with_homeostat=True,
+    ):
+        """
+        Homeostatic loss on the hidden activity h: target sparsity, target rate, decorrelation
+        and activity regularization, activity_reg_lambda * mean(|h| ** activity_reg_p).
+        """
+        if self.activity_reg_lambda > 0 and not with_homeostat:
+            raise ValueError(
+                f"activity_reg_lambda = {self.activity_reg_lambda} but `with_homeostat` flag is "
+                "off. To use activity regularization, set with_homeostat=True and "
+                "--with_homeostat. To train without regularization, set activity_reg_lambda to 0."
+            )
+
         meanrate = torch.mean(h, dim=1)
         sparsity = torch.linalg.vector_norm(h, ord=0, dim=2) / h.size(1)
 
@@ -435,10 +457,12 @@ class PredictiveNet:
             target_rate = torch.Tensor(target_rate)
             normrate = meanrate / target_rate
             rateloss = self.loss_fn(normrate, torch.ones_like(target_rate))
-            if self.reg_lambda_h > 0:
-                rateloss = rateloss + self.reg_lambda_h * torch.mean(h.abs() ** self.reg_p)
-        elif self.reg_lambda_h > 0:
-            rateloss = self.reg_lambda_h * torch.mean(h.abs() ** self.reg_p)
+            if self.activity_reg_lambda > 0:
+                rateloss = rateloss + self.activity_reg_lambda * torch.mean(
+                    h.abs() ** self.activity_reg_p
+                )
+        elif self.activity_reg_lambda > 0:
+            rateloss = self.activity_reg_lambda * torch.mean(h.abs() ** self.activity_reg_p)
         else:
             rateloss = 0
 
@@ -548,6 +572,12 @@ class PredictiveNet:
     def sleepEpoch(
         self, noisemean, noisestd, sequence_duration=2000, num_trials=100, with_homeostat=False
     ):
+        warnings.warn(
+            "sleepEpoch has not been checked and should be reviewed before use: it ignores its "
+            "with_homeostat argument (sleepStep is called with with_homeostat=False), so the "
+            "homeostatic loss, including the activity regularization, is never applied during "
+            "sleep training."
+        )
         device = "cuda" if torch.cuda.is_available() else "cpu"
         # device = "cpu"
         self.pRNN.to(device)
